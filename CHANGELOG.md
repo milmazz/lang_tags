@@ -7,10 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-A feature and bugfix release with breaking changes. The bundled registry is
-unchanged from v0.3.1, but several fixes change what `LangTags.Tag.valid?/1`
-accepts and how two record fields are shaped; see **Changed** before
-upgrading.
+A feature and bugfix release with breaking changes. Several fixes change what
+`LangTags.Tag.valid?/1` accepts and how two record fields are shaped; see
+**Changed** before upgrading.
+
+### Registry data
+
+The bundled IANA language subtag registry moved from **2026-08-08** to
+**2026-11-18**, growing from 9296 to 9298 records:
+
+  * Two variant subtags were added for Uzbek, both with the prefixes `uz` and
+    `uz-Latn`: `1995` (Uzbek Latin orthography of 1995) and `2026` (Uzbek
+    Latin orthography of 2026). `"uz-Latn-2026"` is now valid.
+  * The region `NR` gained the description `"Naoero"`, ahead of `"Nauru"`, so
+    `LangTags.SubTag.descriptions/1` returns both and
+    `LangTags.search("Naoero")` finds it.
 
 ### Added
 

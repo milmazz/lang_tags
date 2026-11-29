@@ -113,7 +113,7 @@ Report the date of the bundled registry:
 
 ```elixir
 iex> LangTags.date()
-"2026-08-08"
+"2026-11-18"
 ```
 
 See the [documentation][Docs] for the full API.
