@@ -5,6 +5,105 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+A feature and bugfix release with breaking changes. The bundled registry is
+unchanged from v0.3.1, but several fixes change what `LangTags.Tag.valid?/1`
+accepts and how two record fields are shaped; see **Changed** before
+upgrading.
+
+### Added
+
+  * `LangTags.Tag.canonicalize/1` returns a tag in the canonical form of
+    [RFC 5646 section 4.5](https://tools.ietf.org/html/rfc5646#section-4.5).
+    `preferred/1` only replaces a tag that is registered as a whole, so
+    `"iw-IL"` had no preferred value although `iw` has been `he` since 1989.
+    `canonicalize/1` also replaces each deprecated subtag (`"iw-IL"` becomes
+    `"he-IL"`, `"en-BU"` becomes `"en-MM"`), collapses a language and its
+    extlang into the extlang's preferred language (`"zh-yue-HK"` becomes
+    `"yue-HK"`), and orders extension sequences by singleton with private use
+    last. Anything without a preferred value is left alone, so the result is
+    not guaranteed to be valid, and a script that restates the language's
+    `Suppress-Script` is kept.
+
+    Deprecation is the only problem it repairs, so whatever else `errors/1`
+    reports for a tag it reports for the canonical form too. An extlang is
+    collapsed only under the language the registry gives as its prefix, and
+    only when it is the tag's one extlang: `"en-yue"` and `"zh-yue-cmn"` are
+    left as they are. A tag with an empty subtag, or with a character other
+    than an ASCII letter or digit, is returned as given.
+
+    The deprecated variant `heploc` is registered with the prefix
+    `ja-Latn-hepburn` and the preferred value `alalc97`, so under that prefix
+    `hepburn` is dropped with it: `"ja-Latn-hepburn-heploc"` becomes
+    `"ja-Latn-alalc97"`, the tag the registry names as preferred. Elsewhere
+    only `heploc` itself is replaced.
+  * `LangTags.Tag.errors/1` reports four new codes: `:invalid_character`,
+    `:empty_extension`, `:empty_private_use` and `:duplicate_extension`.
+
+### Changed
+
+  * The `"Prefix"` field of a record is now always a list. A variant may be
+    registered with several prefixes, and only the last was kept: `1994` has
+    five and reported one. 17 records were affected. Code that reads
+    `record["Prefix"]` as a string needs updating.
+  * The `"Comments"` field holds one string per comment rather than one per
+    line of the registry file, so `LangTags.SubTag.comments/1` no longer
+    breaks a sentence wherever the file happened to wrap it. A record with two
+    `Comments` fields, such as `vaidika`, now keeps both.
+  * `LangTags.Tag.errors/1` reports a subtag containing anything other than
+    ASCII letters and digits as `:invalid_character`, on its own. `"en_US"`
+    used to be reported as `:unknown` and `:no_language`.
+  * `LangTags.Tag.new/1` lowercases ASCII letters only. Unicode lowercasing
+    turns KELVIN SIGN (U+212A) into `k`, so a region written with it passed
+    for `KR`. Any other character is now kept as written and reported as
+    `:invalid_character`.
+  * The `:too_long` message names the kind of subtag, "extension" or
+    "private-use". It said "private-use" for both.
+
+### Fixed
+
+  * `LangTags.Tag.format/1` upper- or title-cased two- and four-letter
+    subtags inside an extension or private-use sequence, unless they came
+    directly after the singleton: `"en-u-ca-buddhist-nu-thai"` came back as
+    `"en-u-ca-buddhist-NU-Thai"`. Everything from the first singleton onwards
+    now stays lowercase, as RFC 5646 section 2.1.1 requires.
+  * Codes inside a private-use range were treated as unregistered. The
+    registry reserves `qaa..qtz` (language), `Qaaa..Qabx` (script), and
+    `QM..QZ` and `XA..XZ` (region) with one record each, and only the range as
+    written was recognized, so `"qaa"`, `"en-Qaaa"` and `"en-XA"` were
+    rejected as `:unknown` while `LangTags.check("qaa..qtz")` returned `true`.
+    Lookups, `LangTags.types/2` and validation now resolve a code inside a
+    range to that range's record.
+  * `LangTags.Tag.valid?/1` returned `true` for several tags that are not
+    well-formed: a singleton with nothing after it (`"en-u"`, `"en-x"`,
+    `"x"`), a tag opening with an extension (`"a-bbb"`), a repeated extension
+    singleton (`"en-a-bbb-a-ccc"`, which RFC 5646 section 2.2.9 names as a
+    condition of validity), and subtags with characters outside ASCII letters
+    and digits (`"en-x-!!!"`, `"é"`).
+  * Everything after `x` is now read as private use, where single-character
+    subtags are allowed. `LangTags.Tag.private_use("en-x-a-b")` returned `[]`
+    and `LangTags.Tag.extensions/1` reported `a` and `b` as extensions.
+  * Folded lines in the registry were misread. A description wrapped onto a
+    second line was cut short and its tail filed under `"Comments"`: `ia` was
+    described as `"Interlingua (International Auxiliary Language"`. 13
+    descriptions were affected. A wrapped comment that happened to contain
+    `": "` became a field of its own on `baku1926`. An unrecognized line now
+    fails the build instead of being guessed at, and `mix lang_tags.update`
+    refuses to write a download that contains one.
+  * CI ran on pushes to `master`, a branch that no longer exists, so nothing
+    pushed to `main` since the rename was checked.
+  * The README said validation covers the variant prefix rule. It does not,
+    and the claim is removed.
+
+### Performance
+
+  * `LangTags.search/2` with a string is about 20 times faster (around 3.0 ms
+    to 0.15 ms for `search("Maltese")`). Descriptions were lowercased on every
+    call; they are now lowercased once at compile time. This adds about 200 KB
+    to the compiled registry module. Results are unchanged, and searching with
+    a `Regex` is unaffected.
+
 ## v0.3.1 - 2026-08-17
 
 A bugfix release. The bundled registry is unchanged from v0.3.0.

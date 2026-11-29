@@ -65,6 +65,25 @@ defmodule Mix.Tasks.LangTags.UpdateTest do
     test "rejects empty contents" do
       assert {:error, _} = Update.validate_registry("")
     end
+
+    test "rejects a line that is not a field, which would not compile" do
+      broken = registry(2_000) <> "Type: language\nSubtag: zz\nthis line has no field name\n%%\n"
+
+      assert {:error, message} = Update.validate_registry(broken)
+      assert message =~ "not a field"
+      assert message =~ "this line has no field name"
+    end
+
+    test "accepts a field folded onto a continuation line" do
+      folded = registry(2_000) <> "Type: language\nSubtag: zz\nDescription: A long\n  description\n%%\n"
+
+      assert Update.validate_registry(folded) == :ok
+    end
+
+    test "accepts blank lines" do
+      assert Update.validate_registry(registry(2_000) <> "\n\n") == :ok
+      assert Update.validate_registry(String.replace(registry(2_000), "\n", "\r\n") <> "\r\n") == :ok
+    end
   end
 
   describe "file_date/1" do

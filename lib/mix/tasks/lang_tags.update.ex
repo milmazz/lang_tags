@@ -106,13 +106,33 @@ defmodule Mix.Tasks.LangTags.Update do
       {:ok, _date} ->
         case count_records(contents, @min_records) do
           count when count >= @min_records ->
-            :ok
+            check_lines(contents)
 
           count ->
             {:error, "too few records (#{count}), expected at least #{@min_records}"}
         end
     end
   end
+
+  # The registry is parsed when `LangTags.Registry` is compiled, and a line
+  # that is neither a field nor a record separator fails the build. Written to
+  # disk, such a file would leave a project that no longer compiles, so the
+  # same rule is applied here first. It is restated rather than shared with
+  # the parser because this task has to keep working when the registry module
+  # cannot be compiled.
+  defp check_lines(contents) do
+    contents
+    |> String.replace(~r{\r?\n[ \t]+}, " ")
+    |> String.splitter(["\r\n", "\n"])
+    |> Enum.find(&(not registry_line?(String.trim(&1))))
+    |> case do
+      nil -> :ok
+      line -> {:error, "a line is not a field: #{inspect(line)}"}
+    end
+  end
+
+  defp registry_line?(line) when line in ["", "%%"], do: true
+  defp registry_line?(line), do: String.contains?(line, ": ")
 
   # Records are separated by lines containing only "%%", with one extra
   # separator between the File-Date header and the first record.

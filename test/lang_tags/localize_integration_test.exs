@@ -50,6 +50,11 @@ if Code.ensure_loaded?(Localize) do
         assert locale.canonical_locale_id == "zh-Hant"
       end
 
+      test "repairs a deprecated subtag before resolving it" do
+        assert {:ok, locale} = MyApp.Locale.resolve("iw-IL")
+        assert locale.canonical_locale_id == "he-IL"
+      end
+
       test "rejects an unregistered subtag with a reason to show the caller" do
         assert {:error, errors} = MyApp.Locale.resolve("en-Qqqq")
 

@@ -325,10 +325,18 @@ defmodule LangTags.SubTag do
   Subtags with this scope can be used to indicate a primary language for which
   no ISO 639 or registered assignment exists.
 
+  This is about language codes only: the range `qaa..qtz`, and any code inside
+  it. The script and region codes reserved for private use, such as `Qaaa` and
+  `XA`, have no scope in the registry and return `false`.
+
   ## Examples
 
       iex> LangTags.SubTag.private_use?("qaa..qtz")
       true
+      iex> LangTags.SubTag.private_use?("qab")
+      true
+      iex> LangTags.SubTag.private_use?("Qaaa")
+      false
 
   """
   @spec private_use?(String.t()) :: boolean
