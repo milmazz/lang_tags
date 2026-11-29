@@ -49,7 +49,7 @@ defmodule LangTags.Mixfile do
   # the test module is skipped when it is absent.
   defp localize_dep do
     if Version.match?(System.version(), ">= 1.17.0") do
-      [{:localize, "~> 1.1", only: :test}]
+      [{:localize, "~> 1.4", only: :test}]
     else
       []
     end

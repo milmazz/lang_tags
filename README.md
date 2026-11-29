@@ -116,7 +116,7 @@ questions.
 localize resolves a tag to a *locale it ships data for*: it normalizes the tag,
 resolves it to a CLDR canonical form through likely-subtag resolution, and
 gives you the data to format numbers, dates, units, plurals and territory names
-for one of CLDR's ~766 locales. `Localize.validate_locale/1` answers "can I
+for one of CLDR's ~657 locales. `Localize.validate_locale/1` answers "can I
 localize with this?"
 
 `lang_tags` validates a tag against the *IANA registry*: whether every subtag

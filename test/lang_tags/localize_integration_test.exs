@@ -103,11 +103,13 @@ if Code.ensure_loaded?(Localize) do
     end
 
     describe "the README's description of localize" do
-      test "ships roughly the ~766 locales the README cites" do
+      # CLDR 49 (localize 1.4.0) stopped publishing 114 locales below Basic
+      # coverage, taking the count from ~766 to ~657.
+      test "ships roughly the ~657 locales the README cites" do
         count = length(Localize.all_locale_ids())
 
-        assert count in 700..850,
-               "README cites ~766 CLDR locales but localize reports #{count}; " <>
+        assert count in 600..720,
+               "README cites ~657 CLDR locales but localize reports #{count}; " <>
                  "update the README if CLDR's coverage has moved"
       end
 
