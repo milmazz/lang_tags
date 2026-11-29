@@ -176,6 +176,19 @@ defmodule LangTags.TagTest do
     assert valid?(tag)
   end
 
+  test "valid?/1 returns true for subtags inside a private-use range" do
+    # qaa..qtz, Qaaa..Qabx, QM..QZ and XA..XZ are each registered as a range.
+    for tag <- ~w(qaa qtz en-Qaaa en-Qabx en-QM en-XA ar-XB qab-Qaaa-XZ) do
+      assert valid?(tag), "expected #{tag} to be valid"
+    end
+  end
+
+  test "valid?/1 returns false for subtags just outside a private-use range" do
+    for tag <- ~w(en-Qaby en-Qqqq en-QL) do
+      refute valid?(tag), "expected #{tag} to be invalid"
+    end
+  end
+
   test "valid?/1 returns false for non-existent tag" do
     refute "zzz" |> new() |> valid?()
     refute "zzz-Latn" |> new() |> valid?()
@@ -239,6 +252,70 @@ defmodule LangTags.TagTest do
     for tag <- ["-en", "en-", "en--US"] do
       assert [%{code: :empty}] = Tag.errors(tag)
     end
+  end
+
+  describe "errors/1 on tags that are not well-formed" do
+    test "reports a subtag containing anything other than letters and digits" do
+      assert [%{code: :invalid_character, subtag: "en_us"}] = Tag.errors("en_US")
+      assert [%{code: :invalid_character, subtag: "en us"}] = Tag.errors("en US")
+      assert [%{code: :invalid_character, subtag: "é"}] = Tag.errors("é")
+      assert [%{code: :invalid_character, subtag: "!!!"}] = Tag.errors("en-x-!!!")
+      assert [%{code: :invalid_character, subtag: "c@"}] = Tag.errors("en-u-c@")
+    end
+
+    test "reports the written form of a private-use range, which is not itself a subtag" do
+      assert [%{code: :invalid_character, subtag: "qaa..qtz"}] = Tag.errors("qaa..qtz")
+    end
+
+    test "reports an extension that is not followed by a subtag" do
+      assert [%{code: :empty_extension, subtag: "u"}] = Tag.errors("en-u")
+      assert [%{code: :empty_extension, subtag: "u"}] = Tag.errors("en-u-x-priv")
+      # An extension subtag has at least two characters, so 'b' opens a second
+      # extension and leaves 'a' without one.
+      assert [%{code: :empty_extension, subtag: "a"}] = Tag.errors("en-a-b-ccc")
+    end
+
+    test "reports a private-use singleton that is not followed by a subtag" do
+      for tag <- ~w(x en-x en-GB-x en-u-ca-x) do
+        assert [%{code: :empty_private_use, subtag: "x"}] = Tag.errors(tag)
+      end
+    end
+
+    test "reports an extension singleton that appears more than once" do
+      # RFC 5646 section 2.2.9 makes this a condition of validity.
+      assert [%{code: :duplicate_extension, subtag: "a"}] = Tag.errors("en-a-bbb-a-ccc")
+      assert [%{code: :duplicate_extension, subtag: "u"}] = Tag.errors("en-u-ca-u-nu")
+    end
+
+    test "reports a tag that opens with an extension instead of a language" do
+      assert [%{code: :no_language, subtag: "a"}] = Tag.errors("a-bbb")
+      assert [%{code: :no_language, subtag: "u"}] = Tag.errors("u-ca-buddhist")
+    end
+
+    test "says whether an overlong subtag sits in an extension or in private use" do
+      assert [%{code: :too_long, message: message}] = Tag.errors("en-u-toolongsubtag")
+      assert message == "the extension subtag 'toolongsubtag' is longer than 8 characters"
+
+      assert [%{code: :too_long, message: message}] = Tag.errors("en-x-toolongsubtag")
+      assert message == "the private-use subtag 'toolongsubtag' is longer than 8 characters"
+    end
+
+    test "accepts anything alphanumeric of up to 8 characters after 'x'" do
+      # Private-use subtags may be a single character, so nothing after 'x'
+      # opens an extension or counts as a repeated singleton.
+      for tag <- ~w(x-local x-a en-x-a-b en-x-a-bbb-a-ccc en-u-ca-buddhist-x-u-ca) do
+        assert Tag.errors(tag) == [], "expected #{tag} to be valid"
+      end
+    end
+  end
+
+  test "private_use/1 keeps single-character subtags" do
+    assert Tag.private_use("en-x-a-b") == ["a", "b"]
+  end
+
+  test "extensions/1 reads nothing after 'x' as an extension" do
+    assert Tag.extensions("en-x-a-b") == %{}
+    assert Tag.extensions("en-u-ca-x-t-en") == %{"u" => ["ca"]}
   end
 
   test "valid?/1 returns false if language subtag is not front of tag" do
@@ -350,6 +427,16 @@ defmodule LangTags.TagTest do
     assert "ZH-hant-hK" |> new() |> format() == "zh-Hant-HK"
   end
 
+  test "format/1 leaves every subtag after a singleton in lowercase" do
+    # RFC 5646 section 2.1.1 exempts two- and four-letter subtags from being
+    # upper- or title-cased once a singleton has appeared, however far back.
+    assert format("en-u-ca-buddhist-nu-thai") == "en-u-ca-buddhist-nu-thai"
+    assert format("EN-us-U-CA-gregory-NU-latn") == "en-US-u-ca-gregory-nu-latn"
+    assert format("de-t-en-us-m0-ungegn") == "de-t-en-us-m0-ungegn"
+    assert format("az-latn-x-latn") == "az-Latn-x-latn"
+    assert format("en-x-us-latn") == "en-x-us-latn"
+  end
+
   test "preferred/1 returns preferred tag if available" do
     tag = new("zh-cmn-Hant")
 
@@ -359,6 +446,117 @@ defmodule LangTags.TagTest do
     assert tag |> preferred() |> format() == "cmn-Hant"
 
     refute "zh-Hans" |> new() |> preferred()
+  end
+
+  describe "canonicalize/1" do
+    defp canonical(tag), do: tag |> Tag.canonicalize() |> format()
+
+    test "replaces a deprecated language subtag with its preferred value" do
+      assert canonical("iw-IL") == "he-IL"
+      assert canonical("in") == "id"
+      assert canonical("mo-MD") == "ro-MD"
+    end
+
+    test "replaces a deprecated region subtag with its preferred value" do
+      assert canonical("en-BU") == "en-MM"
+      assert canonical("de-DD") == "de-DE"
+    end
+
+    test "replaces a language and its extlang with the extlang's preferred language" do
+      assert canonical("zh-yue-HK") == "yue-HK"
+      assert canonical("zh-cmn-Hant-TW") == "cmn-Hant-TW"
+      assert canonical("sgn-ase") == "ase"
+    end
+
+    test "leaves an extlang alone under a language that is not its prefix" do
+      assert canonical("en-yue") == "en-yue"
+    end
+
+    test "replaces a deprecated redundant tag with its preferred value" do
+      assert canonical("zh-cmn-Hant") == "cmn-Hant"
+      assert canonical("sgn-BE-FR") == "sfb"
+    end
+
+    test "replaces a deprecated grandfathered tag with its preferred value" do
+      assert canonical("i-klingon") == "tlh"
+      assert canonical("art-lojban") == "jbo"
+      assert canonical("en-GB-oed") == "en-GB-oxendict"
+    end
+
+    test "leaves a grandfathered tag that has no preferred value" do
+      assert canonical("i-default") == "i-default"
+    end
+
+    test "canonicalizes the subtags of a redundant tag that has no preferred value" do
+      assert canonical("az-Arab") == "az-Arab"
+    end
+
+    test "replaces a deprecated variant together with the variant its prefix names" do
+      # The registry gives 'heploc' the prefix ja-Latn-hepburn and notes that
+      # the preferred tag is ja-Latn-alalc97.
+      assert canonical("ja-Latn-hepburn-heploc") == "ja-Latn-alalc97"
+    end
+
+    test "replaces several deprecated subtags at once" do
+      assert canonical("iw-BU") == "he-MM"
+    end
+
+    test "orders extensions by singleton and keeps private use last" do
+      assert canonical("en-u-ca-buddhist-t-fr-x-b-a") == "en-t-fr-u-ca-buddhist-x-b-a"
+      assert canonical("en-b-ccc-a-aaa") == "en-a-aaa-b-ccc"
+    end
+
+    test "leaves a tag that is already canonical" do
+      for tag <- ~w(en en-GB zh-Hant-TW de-CH-1996 en-US-u-ca-gregory x-local qaa-Qaaa-XA) do
+        assert canonical(tag) == tag
+      end
+    end
+
+    test "keeps a deprecated subtag that has no preferred value" do
+      # Neutral Zone (NT) was withdrawn without a replacement.
+      assert canonical("en-NT") == "en-NT"
+    end
+
+    test "keeps subtags that are not registered" do
+      assert canonical("iw-Qqqq-wubble") == "he-Qqqq-wubble"
+      assert canonical("wubble") == "wubble"
+    end
+
+    test "keeps a script that restates the language's default" do
+      # Dropping it is recommended elsewhere in the RFC, but is not part of
+      # canonicalization.
+      assert canonical("en-Latn") == "en-Latn"
+    end
+
+    test "returns a tag that is not well-formed as it was given" do
+      assert Tag.canonicalize("") == new("")
+      assert Tag.canonicalize("en--US") == new("en--US")
+      assert Tag.canonicalize("en_US") == new("en_US")
+    end
+
+    test "returns a tag map, and accepts one" do
+      assert Tag.canonicalize("IW-il") == %{"Tag" => "he-il"}
+      assert "iw-IL" |> new() |> Tag.canonicalize() == new("he-IL")
+    end
+
+    test "carries the record of a result that is itself registered" do
+      assert "zh-cmn-Hans" |> Tag.canonicalize() |> type() == "tag"
+      assert Tag.canonicalize("iw-Hebr") == new("he-Hebr")
+    end
+
+    test "is idempotent" do
+      for tag <- ~w(iw-IL zh-yue-HK zh-cmn-Hant i-klingon ja-Latn-hepburn-heploc en-u-ca-t-fr en-GB-oed) do
+        once = Tag.canonicalize(tag)
+        assert Tag.canonicalize(once) == once
+      end
+    end
+
+    test "turns a tag that is only invalid for being deprecated into a valid one" do
+      for tag <- ~w(iw-IL in zh-cmn-Hant zh-yue i-klingon en-BU) do
+        refute valid?(tag)
+        assert tag |> Tag.canonicalize() |> valid?(), "expected the canonical form of #{tag} to be valid"
+      end
+    end
   end
 
   test "region/1 and language/1 return subtags for redundant tags" do

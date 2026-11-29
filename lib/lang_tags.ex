@@ -145,18 +145,37 @@ defmodule LangTags do
 
   """
   @spec search(String.t() | Regex.t(), boolean) :: [map]
-  def search(description, all \\ false) do
+  def search(description, all \\ false)
+
+  # A pattern that matched at all has already said everything it can about
+  # how well it matched, so there are no exact matches to put first.
+  def search(%Regex{} = description, all) do
     subtags =
       for {key, type} <- Registry.subtag_keys(),
-          descriptions = descriptions(Registry.subtag(key, type)),
-          matches?(descriptions, description),
-          do: {SubTag.new(key, type), exact?(descriptions, description)}
+          key |> Registry.subtag(type) |> descriptions() |> Enum.any?(&Regex.match?(description, &1)),
+          do: SubTag.new(key, type)
 
     tags =
       for key <- tag_keys(all),
-          descriptions = descriptions(Registry.tag(key)),
-          matches?(descriptions, description),
-          do: {Tag.new(key), exact?(descriptions, description)}
+          key |> Registry.tag() |> descriptions() |> Enum.any?(&Regex.match?(description, &1)),
+          do: Tag.new(key)
+
+    subtags ++ tags
+  end
+
+  def search(description, all) when is_binary(description) do
+    query = String.downcase(description)
+    contains? = contains_fun(query)
+
+    subtags = search_subtags(Registry.subtag_keys(), Registry.subtag_search_texts(), query, contains?, [])
+
+    # There are fewer than a hundred tag records, and they are searched only
+    # on request, so their descriptions are lowercased as they are read.
+    tags =
+      for key <- tag_keys(all),
+          lowered = key |> Registry.tag() |> descriptions() |> Enum.map(&String.downcase/1),
+          Enum.any?(lowered, contains?),
+          do: {Tag.new(key), query in lowered}
 
     {exact, partial} = Enum.split_with(subtags ++ tags, fn {_result, exact?} -> exact? end)
 
@@ -168,23 +187,32 @@ defmodule LangTags do
 
   defp descriptions(record), do: record["Description"] || []
 
-  defp matches?(descriptions, %Regex{} = description) do
-    Enum.any?(descriptions, &Regex.match?(description, &1))
+  # An empty string is found in every description, as String.contains?/2 has
+  # it, but cannot be compiled into a pattern.
+  defp contains_fun(""), do: fn _text -> true end
+
+  defp contains_fun(query) do
+    pattern = :binary.compile_pattern(query)
+    &(:binary.match(&1, pattern) != :nomatch)
   end
 
-  defp matches?(descriptions, description) when is_binary(description) do
-    description = String.downcase(description)
-    Enum.any?(descriptions, &String.contains?(String.downcase(&1), description))
+  # Walks the keys and their precomputed search texts together. A text holds
+  # all the descriptions of one record, so a hit is confirmed against each
+  # description on its own: a query must not match across two of them.
+  defp search_subtags([{key, type} | keys], [text | texts], query, contains?, found) do
+    found =
+      with true <- contains?.(text),
+           lowered = :binary.split(text, "\n", [:global]),
+           true <- Enum.any?(lowered, contains?) do
+        [{SubTag.new(key, type), query in lowered} | found]
+      else
+        false -> found
+      end
+
+    search_subtags(keys, texts, query, contains?, found)
   end
 
-  # Exactness only makes sense for a literal string; a pattern that matched at
-  # all has already said everything it can about how well it matched.
-  defp exact?(_descriptions, %Regex{}), do: false
-
-  defp exact?(descriptions, description) when is_binary(description) do
-    description = String.downcase(description)
-    Enum.any?(descriptions, &(String.downcase(&1) == description))
-  end
+  defp search_subtags([], [], _query, _contains?, found), do: Enum.reverse(found)
 
   @doc """
   Returns a list of subtag maps representing all the *language* type subtags belonging to the given *macrolanguage* type subtag.

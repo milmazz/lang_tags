@@ -40,6 +40,17 @@ iex> LangTags.Tag.preferred("i-klingon")
 %{"Tag" => "tlh"}
 ```
 
+Bring a whole tag to its canonical form, replacing deprecated subtags as well
+as deprecated tags ([RFC 5646 section 4.5][Canonicalization]):
+
+```elixir
+iex> "iw-IL" |> LangTags.Tag.canonicalize() |> LangTags.Tag.format()
+"he-IL"
+
+iex> "zh-yue-HK" |> LangTags.Tag.canonicalize() |> LangTags.Tag.format()
+"yue-HK"
+```
+
 Format a tag according to the RFC 5646 case conventions:
 
 ```elixir
@@ -121,11 +132,11 @@ localize with this?"
 
 `lang_tags` validates a tag against the *IANA registry*: whether every subtag
 is actually registered, whether the tag or one of its subtags is deprecated and
-what its preferred value is, and whether it breaks a `Suppress-Script` or
-variant prefix rule — with a code and a message for each problem it finds. The
-two are not the same test: `bis`, `in` and `zh-cmn-Hant` all resolve to a
-locale under localize, while `lang_tags` reports them as unregistered or
-deprecated and hands you the replacement to store.
+what its preferred value is, and whether it breaks a `Suppress-Script` rule —
+with a code and a message for each problem it finds. The two are not the same
+test: `bis`, `in` and `zh-cmn-Hant` all resolve to a locale under localize,
+while `lang_tags` reports them as unregistered or deprecated and hands you the
+replacement to store.
 
 So the two compose: reject or repair the tag against the registry, then ask
 localize for a locale.
@@ -138,19 +149,13 @@ localize for a locale.
 defmodule MyApp.Locale do
   @doc "Resolve an externally supplied language tag to a locale we can format with."
   def resolve(input) do
-    tag = LangTags.Tag.new(input)
+    # Repair what the registry can repair: a deprecated tag or subtag carries
+    # a modern replacement. Anything still wrong is input we should not accept.
+    tag = LangTags.Tag.canonicalize(input)
 
     case LangTags.Tag.errors(tag) do
-      [] ->
-        Localize.validate_locale(LangTags.Tag.format(tag))
-
-      errors ->
-        # A deprecated tag carries a modern replacement; anything else is
-        # input we should not accept.
-        case LangTags.Tag.preferred(tag) do
-          nil -> {:error, errors}
-          preferred -> Localize.validate_locale(LangTags.Tag.format(preferred))
-        end
+      [] -> Localize.validate_locale(LangTags.Tag.format(tag))
+      errors -> {:error, errors}
     end
   end
 end
@@ -168,6 +173,10 @@ iex> MyApp.Locale.resolve("en-gb")
 # the legacy extlang form in place.
 iex> MyApp.Locale.resolve("zh-cmn-Hant")
 {:ok, Localize.LanguageTag.new!("zh-Hant")}
+
+# A deprecated subtag is repaired as well: "iw" has been "he" since 1989.
+iex> MyApp.Locale.resolve("iw-IL")
+{:ok, Localize.LanguageTag.new!("he-IL")}
 
 # Rejected, with a reason to show the caller.
 iex> MyApp.Locale.resolve("en-Qqqq")
@@ -212,6 +221,7 @@ Apache License 2.0. See [LICENSE][].
 [BCP 47]: https://tools.ietf.org/html/bcp47
 [RFC 5646]: https://tools.ietf.org/html/rfc5646
 [RFC 4647]: https://tools.ietf.org/html/rfc4647
+[Canonicalization]: https://tools.ietf.org/html/rfc5646#section-4.5
 [Registry]: https://www.iana.org/assignments/language-subtag-registry
 [Docs]: https://hexdocs.pm/lang_tags
 [localize]: https://hex.pm/packages/localize

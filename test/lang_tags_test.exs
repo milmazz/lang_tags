@@ -107,6 +107,45 @@ defmodule LangTagsTest do
     assert subtags |> List.first() |> ST.format() == "prs"
   end
 
+  test "search/2 ignores case, including outside ASCII" do
+    lower = L.search("bokmål")
+
+    assert Enum.map(lower, & &1["Subtag"]) == ["nb", "moderat", "radikalt"]
+    assert L.search("BOKMÅL") == lower
+    assert L.search("Bokmål") == lower
+  end
+
+  test "search/2 lists exact matches first, then the rest in registry order" do
+    # 'tlh' and the tag 'i-klingon' are described as exactly "Klingon"; the
+    # script 'piqd' only mentions it, though it comes before the tag in the
+    # registry.
+    codes = "Klingon" |> L.search(true) |> Enum.map(&(&1["Subtag"] || &1["Tag"]))
+
+    assert codes == ["tlh", "i-klingon", "piqd"]
+  end
+
+  test "search/2 leaves out grandfathered and redundant tags unless asked" do
+    refute Enum.any?(L.search("Klingon"), &Map.has_key?(&1, "Tag"))
+    assert Enum.any?(L.search("Klingon", true), &Map.has_key?(&1, "Tag"))
+  end
+
+  test "search/2 does not match across two descriptions of one record" do
+    # 'ro' is described as "Romanian", "Moldavian" and "Moldovan". However
+    # the descriptions are stored, they are searched one at a time.
+    assert L.search("Romanian") != []
+    assert L.search("Romanian\nMoldavian") == []
+    assert L.search("RomanianMoldavian") == []
+  end
+
+  test "search/2 matches every subtag for an empty string" do
+    assert length(L.search("")) == length(LangTags.Registry.subtag_keys())
+  end
+
+  test "search/2 with a Regex is case-sensitive unless the pattern says otherwise" do
+    assert L.search(~r/^klingon$/) == []
+    assert ~r/^klingon$/i |> L.search() |> Enum.map(&ST.format/1) == ["tlh"]
+  end
+
   test "subtags/1 returns subtags" do
     subtags = L.subtags("whatever")
     assert subtags == []
@@ -117,6 +156,64 @@ defmodule LangTagsTest do
     assert subtags |> List.first() |> ST.format() == "mt"
     assert subtags |> Enum.at(1) |> ST.type() == "region"
     assert subtags |> Enum.at(1) |> ST.format() == "MT"
+  end
+
+  describe "codes inside a private-use range" do
+    # The registry reserves four ranges with a single record each: qaa..qtz
+    # (language), Qaaa..Qabx (script), and QM..QZ and XA..XZ (region).
+    test "language/1 resolves a code to the range's record" do
+      subtag = L.language("qab")
+
+      assert subtag["Subtag"] == "qab"
+      assert ST.format(subtag) == "qab"
+      assert ST.scope(subtag) == "private-use"
+      assert ST.descriptions(subtag) == ["Private use"]
+    end
+
+    test "script/1 and region/1 resolve a code and format it by its type" do
+      assert "qaaa" |> L.script() |> ST.format() == "Qaaa"
+      assert "xa" |> L.region() |> ST.format() == "XA"
+      assert "QZ" |> L.region() |> ST.descriptions() == ["Private use"]
+    end
+
+    test "the ends of a range are included and its neighbours are not" do
+      assert L.language("qaa")
+      assert L.language("qtz")
+      refute "qua" |> L.language() |> ST.scope() == "private-use"
+      assert L.script("qabx")
+      refute L.script("qaby")
+      assert L.region("qm")
+      refute L.region("ql")
+    end
+
+    test "a code that sorts inside a range but is not made of letters is not in it" do
+      refute L.language("qa{")
+      refute L.language("qa1")
+    end
+
+    test "types/1 reports the type of the range" do
+      assert L.types("qab") == ["language"]
+      assert L.types("Qaaa") == ["script"]
+      assert L.types("XA") == ["region"]
+    end
+
+    test "types/1 merges a range with a code registered on its own" do
+      # 'qu' is Quechua, and also falls inside the QM..QZ region range.
+      assert L.types("qu") == ["language", "region"]
+      assert "qu" |> L.subtags() |> Enum.map(&ST.type/1) == ["language", "region"]
+    end
+
+    test "filter/1 no longer reports them as unregistered" do
+      assert L.filter(["qab", "xa", "qaaa", "wubble"]) == ["wubble"]
+    end
+
+    test "the predicates of LangTags.SubTag agree" do
+      assert ST.language?("qab")
+      assert ST.script?("Qaaa")
+      assert ST.region?("XA")
+      assert ST.private_use?("qab")
+      refute ST.private_use?("en")
+    end
   end
 
   test "check/1 checks tag validity" do

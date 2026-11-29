@@ -78,6 +78,124 @@ defmodule LangTags.Tag do
   end
 
   @doc """
+  Returns the tag in canonical form, as a tag map.
+
+  Where `preferred/1` only replaces a tag that is registered as a whole, this
+  follows [RFC 5646 section 4.5](https://tools.ietf.org/html/rfc5646#section-4.5)
+  and also repairs the subtags inside a tag:
+
+    * a grandfathered or redundant tag is replaced by its preferred value
+    * each subtag is replaced by its preferred value, so `iw` becomes `he`
+      and the region `BU` becomes `MM`
+    * a language followed by one of its extlangs is replaced by the extlang's
+      preferred language, so `zh-yue` becomes `yue`
+    * extension sequences are ordered by their singleton, with the private-use
+      sequence kept last
+
+  Anything without a preferred value is left as it is, including subtags that
+  are not registered and those that were deprecated without a replacement. The
+  result is therefore not guaranteed to be valid; pass it to `errors/1` to
+  find out. A script that merely restates the language's default is kept as
+  well, since removing it is not part of canonicalization.
+
+  ## Examples
+
+      iex> "iw-IL" |> LangTags.Tag.canonicalize() |> LangTags.Tag.format()
+      "he-IL"
+      iex> "zh-yue-HK" |> LangTags.Tag.canonicalize() |> LangTags.Tag.format()
+      "yue-HK"
+      iex> "en-u-ca-buddhist-t-fr" |> LangTags.Tag.canonicalize() |> LangTags.Tag.format()
+      "en-t-fr-u-ca-buddhist"
+      iex> LangTags.Tag.canonicalize("i-klingon")
+      %{"Tag" => "tlh"}
+
+  """
+  @spec canonicalize(map | String.t()) :: map
+  def canonicalize(tag) when is_binary(tag), do: tag |> new() |> canonicalize()
+
+  def canonicalize(tag) when is_map(tag) do
+    case tag["Record"] do
+      %{"Preferred-Value" => preferred} -> preferred |> new() |> canonicalize_subtags()
+      # Registered whole and never decomposed, so there is nothing to repair.
+      %{"Type" => "grandfathered"} -> tag
+      _redundant_or_unregistered -> canonicalize_subtags(tag)
+    end
+  end
+
+  defp canonicalize_subtags(tag) do
+    subtags = String.split(tag["Tag"], "-")
+
+    # An empty subtag means the tag is not well-formed, and there is no
+    # telling which part of it was meant to be what.
+    if "" in subtags do
+      tag
+    else
+      {codes, rest} = Enum.split_while(subtags, &(String.length(&1) > 1))
+
+      codes =
+        codes
+        |> Enum.with_index()
+        |> Enum.map(fn {code, i} -> classify(code, i) end)
+        |> collapse_extlang()
+        |> drop_superseded_variants()
+        |> Enum.map(&preferred_code/1)
+
+      sequences =
+        rest
+        |> chunk_by_singleton()
+        |> Enum.sort_by(fn {singleton, _subtags} -> {singleton == "x", singleton} end)
+        |> Enum.flat_map(fn {singleton, subtags} -> [singleton | subtags] end)
+
+      new(Enum.join(codes ++ sequences, "-"))
+    end
+  end
+
+  # The canonical form of a tag contains no extlang: "zh-yue" is "yue". The
+  # extlang only stands in for its preferred language under the prefix the
+  # registry gives it, so "en-yue" is left alone.
+  defp collapse_extlang([%{type: "language", code: language}, %{type: "extlang", code: extlang} | rest] = classified) do
+    case Registry.subtag(extlang, "extlang") do
+      %{"Preferred-Value" => preferred, "Prefix" => prefixes} ->
+        if language in Enum.map(prefixes, &String.downcase/1) do
+          [%{code: String.downcase(preferred), type: "language", known?: true} | rest]
+        else
+          classified
+        end
+
+      _no_preferred_language ->
+        classified
+    end
+  end
+
+  defp collapse_extlang(classified), do: classified
+
+  # A deprecated variant can replace more than itself. The registry gives
+  # 'heploc' the prefix "ja-Latn-hepburn" and the preferred value 'alalc97',
+  # and notes that the preferred tag is "ja-Latn-alalc97": the variant named
+  # in the prefix goes too.
+  defp drop_superseded_variants(classified) do
+    superseded =
+      for %{type: "variant", code: code} <- classified,
+          %{"Preferred-Value" => _preferred} = record <- [Registry.subtag(code, "variant")],
+          prefix <- record["Prefix"] || [],
+          part <- prefix |> String.downcase() |> String.split("-"),
+          do: part
+
+    Enum.reject(classified, &(&1.type == "variant" and &1.code in superseded))
+  end
+
+  # An extlang that was not collapsed is not under its prefix, and its
+  # preferred value is a language, which cannot stand in its place.
+  defp preferred_code(%{type: type, code: code}) when type in [nil, "extlang"], do: code
+
+  defp preferred_code(%{type: type, code: code}) do
+    case Registry.subtag(code, type) do
+      %{"Preferred-Value" => preferred} -> String.downcase(preferred)
+      _no_preferred_value -> code
+    end
+  end
+
+  @doc """
   Returns a list of subtags making up the tag, as `Subtag` maps.
 
   Note that if the tag is *grandfathered* the result will be an empty list
@@ -222,9 +340,15 @@ defmodule LangTags.Tag do
     * `:subtag_deprecated` - a subtag is deprecated
     * `:empty` - the tag is empty, or a leading, trailing, or doubled hyphen
       produces an empty subtag
+    * `:invalid_character` - a subtag contains something other than ASCII
+      letters and digits
     * `:no_language` - the tag does not begin with a language subtag
     * `:unknown` - a code is not in the registry
-    * `:too_long` - a private-use subtag exceeds 8 characters
+    * `:too_long` - an extension or private-use subtag exceeds 8 characters
+    * `:empty_extension` - an extension singleton is not followed by a subtag
+    * `:empty_private_use` - the private-use singleton `x` is not followed by
+      a subtag
+    * `:duplicate_extension` - the same extension singleton appears twice
     * `:extra_language`, `:extra_extlang`, `:extra_script`, `:extra_region` -
       a subtag type that may appear only once appears more than once
     * `:duplicate_variant` - the same variant subtag appears twice
@@ -269,9 +393,13 @@ defmodule LangTags.Tag do
   end
 
   defp subtag_errors(tag) do
-    case empty_errors(tag["Tag"]) do
-      [] -> decomposition_errors(tag)
-      errors -> errors
+    subtags = String.split(tag["Tag"], "-")
+
+    # A tag that is not well-formed at this level cannot be decomposed into
+    # subtags of a known type, so these problems are reported on their own.
+    with [] <- empty_errors(tag["Tag"]),
+         [] <- character_errors(subtags) do
+      decomposition_errors(subtags)
     end
   end
 
@@ -288,18 +416,31 @@ defmodule LangTags.Tag do
     end
   end
 
-  defp decomposition_errors(tag) do
+  # Subtags are made of ASCII letters and digits only (RFC 5646 section 2.1).
+  # Without this check a stray character hides in whatever a subtag is taken
+  # for: "é" has a length of one and would pass for a singleton.
+  defp character_errors(subtags) do
+    for subtag <- subtags, not alphanumeric?(subtag) do
+      error(:invalid_character, subtag, "the subtag '#{subtag}' contains a character other than a letter or digit")
+    end
+  end
+
+  defp alphanumeric?(<<char, rest::binary>>) when char in ?a..?z or char in ?0..?9, do: alphanumeric?(rest)
+  defp alphanumeric?(<<>>), do: true
+  defp alphanumeric?(_other), do: false
+
+  defp decomposition_errors(subtags) do
     # Everything from the first singleton onwards is an extension or a
     # private-use sequence and is not classified as a subtag.
-    {codes, private} =
-      tag["Tag"] |> String.split("-") |> Enum.split_while(&(String.length(&1) > 1))
+    {codes, rest} = Enum.split_while(subtags, &(String.length(&1) > 1))
 
+    sequences = chunk_by_singleton(rest)
     classified = codes |> Enum.with_index() |> Enum.map(fn {code, i} -> classify(code, i) end)
 
     Enum.concat([
-      private_use_errors(private),
+      sequence_errors(sequences),
       unknown_errors(classified),
-      no_language_errors(classified),
+      no_language_errors(classified, sequences),
       deprecated_subtag_errors(classified),
       extra_subtag_errors(classified),
       duplicate_variant_errors(classified),
@@ -330,14 +471,40 @@ defmodule LangTags.Tag do
   defp candidate_types(_index, 4), do: ["variant", "script"]
   defp candidate_types(_index, _length), do: ["variant"]
 
+  defp sequence_errors(sequences) do
+    Enum.flat_map(sequences, &sequence_content_errors/1) ++ duplicate_extension_errors(sequences)
+  end
+
+  defp sequence_content_errors({"x", []}) do
+    [error(:empty_private_use, "x", "the private-use singleton 'x' is not followed by a subtag")]
+  end
+
+  defp sequence_content_errors({"x", subtags}), do: too_long_errors(subtags, "private-use")
+
+  defp sequence_content_errors({singleton, []}) do
+    [error(:empty_extension, singleton, "the extension '#{singleton}' is not followed by a subtag")]
+  end
+
+  defp sequence_content_errors({_singleton, subtags}), do: too_long_errors(subtags, "extension")
+
   # The limit applies to each component, not to the sequence as a whole, so
   # "en-x-more-than-eight-chars" is fine but "en-x-morethaneightchars" is not.
-  defp private_use_errors([]), do: []
-
-  defp private_use_errors([_singleton | components]) do
-    for code <- components, String.length(code) > 8 do
-      error(:too_long, code, "the private-use subtag '#{code}' is longer than 8 characters")
+  defp too_long_errors(subtags, kind) do
+    for subtag <- subtags, String.length(subtag) > 8 do
+      error(:too_long, subtag, "the #{kind} subtag '#{subtag}' is longer than 8 characters")
     end
+  end
+
+  # A singleton may introduce only one extension (RFC 5646 section 2.2.9).
+  # 'x' cannot repeat: everything after it belongs to the private-use sequence.
+  defp duplicate_extension_errors(sequences) do
+    sequences
+    |> Enum.frequencies_by(fn {singleton, _subtags} -> singleton end)
+    |> Enum.filter(fn {_singleton, count} -> count > 1 end)
+    |> Enum.sort()
+    |> Enum.map(fn {singleton, _count} ->
+      error(:duplicate_extension, singleton, "the extension '#{singleton}' appears more than once")
+    end)
   end
 
   defp unknown_errors(classified) do
@@ -347,12 +514,14 @@ defmodule LangTags.Tag do
   end
 
   # A tag made up only of a private-use sequence, such as "x-local", has no
-  # language subtag and does not need one.
-  defp no_language_errors([]), do: []
-  defp no_language_errors([%{type: "language"} | _rest]), do: []
+  # language subtag and does not need one. An extension has to follow one.
+  defp no_language_errors([], [{"x", _subtags} | _rest]), do: []
+  defp no_language_errors([], [{singleton, _subtags} | _rest]), do: [no_language_error(singleton)]
+  defp no_language_errors([%{type: "language"} | _rest], _sequences), do: []
+  defp no_language_errors([%{code: code} | _rest], _sequences), do: [no_language_error(code)]
 
-  defp no_language_errors([%{code: code} | _rest]) do
-    [error(:no_language, code, "the tag does not begin with a language subtag")]
+  defp no_language_error(code) do
+    error(:no_language, code, "the tag does not begin with a language subtag")
   end
 
   defp deprecated_subtag_errors(classified) do
@@ -528,14 +697,13 @@ defmodule LangTags.Tag do
   def format(tag) when is_binary(tag), do: tag |> new() |> format()
 
   def format(tag) when is_map(tag) do
-    tag["Tag"]
-    |> String.split("-")
-    |> Enum.with_index()
-    |> Enum.reduce([], fn {value, index}, acc ->
-      format_by_index(index, value, acc)
-    end)
-    |> Enum.reverse()
-    |> Enum.join("-")
+    # The conventions apply only up to the first singleton. Everything from
+    # there on is an extension or private-use sequence and stays lowercase,
+    # which `new/1` has already made it.
+    {subtags, from_singleton} =
+      tag["Tag"] |> String.split("-") |> Enum.split_while(&(String.length(&1) > 1))
+
+    Enum.join(format_subtags(subtags) ++ from_singleton, "-")
   end
 
   ## Helpers
@@ -590,31 +758,24 @@ defmodule LangTags.Tag do
 
   defp chunk_by_singleton([]), do: []
 
+  # Private-use subtags may be a single character, so once 'x' appears nothing
+  # after it opens another sequence.
+  defp chunk_by_singleton(["x" | rest]), do: [{"x", rest}]
+
   defp chunk_by_singleton([singleton | rest]) do
     {subtags, remainder} = Enum.split_while(rest, &(String.length(&1) > 1))
     [{singleton, subtags} | chunk_by_singleton(remainder)]
   end
 
-  defp format_by_index(0, value, _acc), do: [value]
+  # The first subtag is the language and is never recased.
+  defp format_subtags([]), do: []
+  defp format_subtags([language | rest]), do: [language | Enum.map(rest, &format_subtag/1)]
 
-  defp format_by_index(_index, value, acc) do
-    if acc |> hd() |> String.length() == 1 do
-      [value | acc]
-    else
-      format_by_string_length(acc, value)
-    end
-  end
-
-  defp format_by_string_length(acc, value) do
-    case String.length(value) do
-      2 ->
-        [String.upcase(value) | acc]
-
-      4 ->
-        [String.capitalize(value) | acc]
-
-      _ ->
-        [value | acc]
+  defp format_subtag(subtag) do
+    case String.length(subtag) do
+      2 -> String.upcase(subtag)
+      4 -> String.capitalize(subtag)
+      _ -> subtag
     end
   end
 
