@@ -46,8 +46,10 @@ defmodule LangTags.Tag do
   @spec new(String.t()) :: map
   def new(tag) do
     # Lowercase for consistency (case is only a formatting
-    # convention, not a standard requirement)
-    tag = tag |> String.trim() |> String.downcase()
+    # convention, not a standard requirement). Only ASCII is lowercased: a
+    # tag is made of ASCII letters and digits, and Unicode lowercasing would
+    # turn KELVIN SIGN into a "k" that the tag never contained.
+    tag = tag |> String.trim() |> String.downcase(:ascii)
 
     # Most tags are neither grandfathered nor redundant, so a miss here is the
     # common case and must not go through an exception.
@@ -98,6 +100,20 @@ defmodule LangTags.Tag do
   find out. A script that merely restates the language's default is kept as
   well, since removing it is not part of canonicalization.
 
+  Deprecation is the only problem this repairs. Whatever else `errors/1`
+  reports for a tag, it reports for the canonical form too:
+
+    * an extlang is only collapsed under the language the registry gives as
+      its prefix, and only when it is the tag's one extlang, so `en-yue` and
+      `zh-yue-cmn` are left as they are
+    * a tag with an empty subtag, or with a character other than an ASCII
+      letter or digit, cannot be split into subtags and is returned as given
+
+  A deprecated variant can stand for more than itself. The registry gives
+  `heploc` the prefix `ja-Latn-hepburn` and the preferred value `alalc97`, so
+  under that prefix `hepburn` goes with it: `ja-Latn-hepburn-heploc` becomes
+  `ja-Latn-alalc97`. Elsewhere only the variant itself is replaced.
+
   ## Examples
 
       iex> "iw-IL" |> LangTags.Tag.canonicalize() |> LangTags.Tag.format()
@@ -108,6 +124,8 @@ defmodule LangTags.Tag do
       "en-t-fr-u-ca-buddhist"
       iex> LangTags.Tag.canonicalize("i-klingon")
       %{"Tag" => "tlh"}
+      iex> "ja-Latn-hepburn-heploc" |> LangTags.Tag.canonicalize() |> LangTags.Tag.format()
+      "ja-Latn-alalc97"
 
   """
   @spec canonicalize(map | String.t()) :: map
@@ -115,7 +133,7 @@ defmodule LangTags.Tag do
 
   def canonicalize(tag) when is_map(tag) do
     case tag["Record"] do
-      %{"Preferred-Value" => preferred} -> preferred |> new() |> canonicalize_subtags()
+      %{"Preferred-Value" => preferred} -> preferred |> new() |> canonicalize()
       # Registered whole and never decomposed, so there is nothing to repair.
       %{"Type" => "grandfathered"} -> tag
       _redundant_or_unregistered -> canonicalize_subtags(tag)
@@ -125,11 +143,10 @@ defmodule LangTags.Tag do
   defp canonicalize_subtags(tag) do
     subtags = String.split(tag["Tag"], "-")
 
-    # An empty subtag means the tag is not well-formed, and there is no
-    # telling which part of it was meant to be what.
-    if "" in subtags do
-      tag
-    else
+    # The same test `errors/1` applies before it decomposes a tag: with an
+    # empty subtag or a stray character there is no telling which part was
+    # meant to be what.
+    if Enum.all?(subtags, &(&1 != "" and alphanumeric?(&1))) do
       {codes, rest} = Enum.split_while(subtags, &(String.length(&1) > 1))
 
       codes =
@@ -137,7 +154,7 @@ defmodule LangTags.Tag do
         |> Enum.with_index()
         |> Enum.map(fn {code, i} -> classify(code, i) end)
         |> collapse_extlang()
-        |> drop_superseded_variants()
+        |> merge_variants()
         |> Enum.map(&preferred_code/1)
 
       sequences =
@@ -146,42 +163,77 @@ defmodule LangTags.Tag do
         |> Enum.sort_by(fn {singleton, _subtags} -> {singleton == "x", singleton} end)
         |> Enum.flat_map(fn {singleton, subtags} -> [singleton | subtags] end)
 
-      new(Enum.join(codes ++ sequences, "-"))
+      # Replacing a subtag can spell out a tag that is registered, and
+      # deprecated, in its own right: "sgn-DD" becomes "sgn-DE", whose
+      # preferred value is "gsg".
+      case new(Enum.join(codes ++ sequences, "-")) do
+        %{"Record" => %{"Preferred-Value" => _preferred}} = replaced -> canonicalize(replaced)
+        replaced -> replaced
+      end
+    else
+      tag
     end
   end
 
   # The canonical form of a tag contains no extlang: "zh-yue" is "yue". The
   # extlang only stands in for its preferred language under the prefix the
-  # registry gives it, so "en-yue" is left alone.
+  # registry gives it, so "en-yue" is left alone. So is a tag with a second
+  # extlang, which is an error that collapsing the first would hide: "yue-cmn"
+  # reads as a language and its one extlang.
   defp collapse_extlang([%{type: "language", code: language}, %{type: "extlang", code: extlang} | rest] = classified) do
-    case Registry.subtag(extlang, "extlang") do
-      %{"Preferred-Value" => preferred, "Prefix" => prefixes} ->
-        if language in Enum.map(prefixes, &String.downcase/1) do
-          [%{code: String.downcase(preferred), type: "language", known?: true} | rest]
-        else
-          classified
-        end
-
-      _no_preferred_language ->
-        classified
+    with false <- Enum.any?(rest, &(&1.type == "extlang")),
+         %{"Preferred-Value" => preferred, "Prefix" => prefixes} <- Registry.subtag(extlang, "extlang"),
+         true <- language in Enum.map(prefixes, &String.downcase/1) do
+      [%{code: String.downcase(preferred), type: "language", known?: true} | rest]
+    else
+      _kept -> classified
     end
   end
 
   defp collapse_extlang(classified), do: classified
 
-  # A deprecated variant can replace more than itself. The registry gives
-  # 'heploc' the prefix "ja-Latn-hepburn" and the preferred value 'alalc97',
-  # and notes that the preferred tag is "ja-Latn-alalc97": the variant named
-  # in the prefix goes too.
-  defp drop_superseded_variants(classified) do
-    superseded =
-      for %{type: "variant", code: code} <- classified,
-          %{"Preferred-Value" => _preferred} = record <- [Registry.subtag(code, "variant")],
-          prefix <- record["Prefix"] || [],
-          part <- prefix |> String.downcase() |> String.split("-"),
-          do: part
+  # Replacing a deprecated variant can make another variant redundant, which
+  # is then dropped rather than left to turn up twice. A tag that already
+  # repeats a variant is in error, and is only given the plain replacement so
+  # that the error is still there to report.
+  defp merge_variants(classified) do
+    variants = for %{type: "variant", code: code} <- classified, do: code
 
-    Enum.reject(classified, &(&1.type == "variant" and &1.code in superseded))
+    if variants == Enum.uniq(variants) do
+      codes = Enum.map(classified, & &1.code)
+      redundant = Enum.flat_map(variants, &redundant_variants(&1, codes, variants))
+
+      Enum.reject(classified, &(&1.type == "variant" and &1.code in redundant))
+    else
+      classified
+    end
+  end
+
+  defp redundant_variants(variant, codes, variants) do
+    case Registry.subtag(variant, "variant") do
+      %{"Preferred-Value" => preferred} = record ->
+        # The replacement is already in the tag, so the deprecated variant
+        # only has to go.
+        itself = if String.downcase(preferred) in variants, do: [variant], else: []
+
+        # The replacement stands for the whole prefix. The registry gives
+        # 'heploc' the prefix "ja-Latn-hepburn" and the preferred value
+        # 'alalc97', and notes that the preferred tag is "ja-Latn-alalc97":
+        # under that prefix 'hepburn' goes too.
+        itself ++ Enum.flat_map(record["Prefix"] || [], &prefix_subtags(&1, codes))
+
+      _no_preferred_value ->
+        []
+    end
+  end
+
+  # The subtags of a prefix, when the tag is under it: it opens with the
+  # prefix's language and carries the rest of its subtags.
+  defp prefix_subtags(prefix, [language | rest]) do
+    case prefix |> String.downcase() |> String.split("-") do
+      [^language | subtags] -> if subtags -- rest == [], do: subtags, else: []
+      _another_language -> []
+    end
   end
 
   # An extlang that was not collapsed is not under its prefix, and its
@@ -471,8 +523,12 @@ defmodule LangTags.Tag do
   defp candidate_types(_index, 4), do: ["variant", "script"]
   defp candidate_types(_index, _length), do: ["variant"]
 
+  # A sequence that repeats, as in "en-u-u", has the same problem each time,
+  # which is reported once.
   defp sequence_errors(sequences) do
-    Enum.flat_map(sequences, &sequence_content_errors/1) ++ duplicate_extension_errors(sequences)
+    content_errors = sequences |> Enum.flat_map(&sequence_content_errors/1) |> Enum.uniq()
+
+    content_errors ++ duplicate_extension_errors(sequences)
   end
 
   defp sequence_content_errors({"x", []}) do

@@ -261,6 +261,11 @@ defmodule LangTags.TagTest do
       assert [%{code: :invalid_character, subtag: "é"}] = Tag.errors("é")
       assert [%{code: :invalid_character, subtag: "!!!"}] = Tag.errors("en-x-!!!")
       assert [%{code: :invalid_character, subtag: "c@"}] = Tag.errors("en-u-c@")
+      # KELVIN SIGN lowercases to an ASCII "k", but it is not a letter a
+      # subtag may contain.
+      assert [%{code: :invalid_character}] = Tag.errors("en-\u212AR")
+      assert [%{code: :invalid_character}] = Tag.errors("\u212Ao")
+      refute valid?("en-\u212AR")
     end
 
     test "reports the written form of a private-use range, which is not itself a subtag" do
@@ -285,6 +290,9 @@ defmodule LangTags.TagTest do
       # RFC 5646 section 2.2.9 makes this a condition of validity.
       assert [%{code: :duplicate_extension, subtag: "a"}] = Tag.errors("en-a-bbb-a-ccc")
       assert [%{code: :duplicate_extension, subtag: "u"}] = Tag.errors("en-u-ca-u-nu")
+      # Each problem is reported once, however often the singleton repeats.
+      assert [%{code: :empty_extension, subtag: "u"}, %{code: :duplicate_extension, subtag: "u"}] =
+               Tag.errors("sgn-u-u")
     end
 
     test "reports a tag that opens with an extension instead of a language" do
@@ -472,6 +480,22 @@ defmodule LangTags.TagTest do
       assert canonical("en-yue") == "en-yue"
     end
 
+    test "leaves a tag with more than one extlang alone" do
+      # Only one extlang is allowed. Collapsing the first would leave the
+      # second looking like the only one, and hide the error.
+      for tag <- ~w(zh-yue-cmn zh-cmn-yue zh-yue-yue) do
+        assert canonical(tag) == tag
+        assert [%{code: :extra_extlang}] = Tag.errors(Tag.canonicalize(tag))
+      end
+    end
+
+    test "replaces the tag that replacing a subtag produces" do
+      # Replacing the region gives "sgn-DE" and "sgn-FR", which are deprecated
+      # redundant tags with preferred values of their own.
+      assert canonical("sgn-DD") == "gsg"
+      assert canonical("sgn-FX") == "fsl"
+    end
+
     test "replaces a deprecated redundant tag with its preferred value" do
       assert canonical("zh-cmn-Hant") == "cmn-Hant"
       assert canonical("sgn-BE-FR") == "sfb"
@@ -495,6 +519,23 @@ defmodule LangTags.TagTest do
       # The registry gives 'heploc' the prefix ja-Latn-hepburn and notes that
       # the preferred tag is ja-Latn-alalc97.
       assert canonical("ja-Latn-hepburn-heploc") == "ja-Latn-alalc97"
+      assert canonical("ja-Latn-JP-hepburn-heploc") == "ja-Latn-JP-alalc97"
+    end
+
+    test "keeps the variant a prefix names when the tag is not under that prefix" do
+      assert canonical("en-hepburn-heploc") == "en-hepburn-alalc97"
+      assert canonical("ja-hepburn-heploc") == "ja-hepburn-alalc97"
+      assert canonical("ja-Latn-heploc") == "ja-Latn-alalc97"
+    end
+
+    test "does not repeat a variant that is already there" do
+      assert canonical("ja-Latn-heploc-alalc97") == "ja-Latn-alalc97"
+      assert canonical("ja-Latn-alalc97-heploc") == "ja-Latn-alalc97"
+      assert canonical("ja-Latn-hepburn-heploc-alalc97") == "ja-Latn-alalc97"
+    end
+
+    test "keeps a variant that was already repeated" do
+      assert canonical("ja-Latn-alalc97-alalc97") == "ja-Latn-alalc97-alalc97"
     end
 
     test "replaces several deprecated subtags at once" do
@@ -528,10 +569,18 @@ defmodule LangTags.TagTest do
       assert canonical("en-Latn") == "en-Latn"
     end
 
-    test "returns a tag that is not well-formed as it was given" do
+    test "returns a tag that cannot be split into subtags as it was given" do
       assert Tag.canonicalize("") == new("")
       assert Tag.canonicalize("en--US") == new("en--US")
+      assert Tag.canonicalize("iw--IL") == new("iw--IL")
       assert Tag.canonicalize("en_US") == new("en_US")
+      assert Tag.canonicalize("iw-é") == new("iw-é")
+      assert Tag.canonicalize("iw-IL-x-!!!") == new("iw-IL-x-!!!")
+    end
+
+    test "still replaces subtags when an extension or private-use sequence is empty" do
+      assert canonical("iw-IL-x") == "he-IL-x"
+      assert canonical("iw-u") == "he-u"
     end
 
     test "returns a tag map, and accepts one" do
@@ -545,9 +594,55 @@ defmodule LangTags.TagTest do
     end
 
     test "is idempotent" do
-      for tag <- ~w(iw-IL zh-yue-HK zh-cmn-Hant i-klingon ja-Latn-hepburn-heploc en-u-ca-t-fr en-GB-oed) do
+      for tag <- ~w(iw-IL zh-yue-HK zh-cmn-Hant i-klingon ja-Latn-hepburn-heploc en-u-ca-t-fr en-GB-oed sgn-DD) do
         once = Tag.canonicalize(tag)
         assert Tag.canonicalize(once) == once
+      end
+    end
+
+    # Every registered tag, every region under every language that opens a
+    # registered tag, and the extlang and variant shapes that have their own
+    # rules. Deprecation is the only thing canonicalization may repair.
+    defp canonicalize_corpus do
+      tags = LangTags.Registry.tag_keys()
+      regions = for {code, "region"} <- LangTags.Registry.subtag_keys(), not String.contains?(code, ".."), do: code
+      languages = Enum.uniq(~w(en iw in ja ar ms) ++ Enum.map(tags, &(&1 |> String.split("-") |> hd())))
+      extlangs = ~w(yue cmn ase ajp msi)
+      variants = ~w(hepburn heploc alalc97)
+
+      Enum.concat([
+        tags,
+        for(language <- languages, region <- regions, do: "#{language}-#{region}"),
+        for(language <- ~w(zh en sgn ar ms), a <- extlangs, do: "#{language}-#{a}"),
+        for(language <- ~w(zh en sgn ar ms), a <- extlangs, b <- extlangs, do: "#{language}-#{a}-#{b}"),
+        for(
+          prefix <- ~w(ja ja-latn ja-latn-jp en en-latn),
+          a <- variants,
+          b <- [nil | variants],
+          c <- [nil | variants],
+          do: Enum.join([prefix, a | Enum.reject([b, c], &is_nil/1)], "-")
+        )
+      ])
+    end
+
+    defp error_codes(tag), do: tag |> Tag.errors() |> Enum.map(& &1.code) |> Enum.uniq()
+
+    test "is idempotent across the registry" do
+      for tag <- canonicalize_corpus() do
+        once = Tag.canonicalize(tag)
+        assert Tag.canonicalize(once) == once, "canonicalizing #{tag} twice gave a different tag than once"
+      end
+    end
+
+    test "neither hides nor adds an error other than a deprecation" do
+      deprecations = [:deprecated, :subtag_deprecated]
+
+      for tag <- canonicalize_corpus() do
+        before = error_codes(tag) -- deprecations
+        canonical = Tag.canonicalize(tag)
+
+        assert error_codes(canonical) -- deprecations == before,
+               "#{tag} became #{canonical["Tag"]} and its errors changed from #{inspect(before)}"
       end
     end
 

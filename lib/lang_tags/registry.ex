@@ -96,8 +96,14 @@ defmodule LangTags.Registry do
         [k, v] ->
           {Map.put(record, k, v), lang_types, subtag_records, tag_records, scope_records, macrolanguages}
 
-        # Every line is a field once the file is unfolded. Anything else means
-        # the format changed, and guessing would quietly corrupt a record.
+        # A blank line carries nothing, and skipping it cannot change a record.
+        [""] ->
+          {record, lang_types, subtag_records, tag_records, scope_records, macrolanguages}
+
+        # Every other line is a field once the file is unfolded. Anything else
+        # means the format changed, and guessing would quietly corrupt a
+        # record. `mix lang_tags.update` applies the same rule before it
+        # writes a download, so keep the two in step.
         [other] ->
           raise "priv/language-subtag-registry contains a line that is not a field: #{inspect(other)}"
       end
@@ -299,9 +305,10 @@ defmodule LangTags.Registry do
 
   ## Search index
   #
-  # LangTags.search/2 compares lowercased descriptions, and lowercasing all
-  # 9845 of them on every call was most of its cost. They are lowercased once
-  # here instead: one binary per subtag record, its descriptions joined by a
+  # LangTags.search/2 compares lowercased descriptions, and lowercasing every
+  # subtag's descriptions on every call was most of its cost. They are
+  # lowercased once here instead. The few tag records are still lowercased per
+  # call. There is one binary per subtag record, its descriptions joined by a
   # line break, in the same order as @subtag_keys so the two lists can be
   # walked together without storing the keys a second time.
   @subtag_search_texts subtag_records
